@@ -45,6 +45,12 @@
             "type": "int",
             "default": 3600
           },
+          "alert_interval": {
+            "description": "重复提醒间隔",
+            "hint": "以秒计。距上一次余额不足提醒发送成功未超过该时间时，不再发送新的提醒；填 0 表示每次轮询都提醒",
+            "type": "int",
+            "default": 3600
+          },
           "fixed_notify_cron_on": {
             "description": "开启定时推送",
             "type": "bool",

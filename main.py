@@ -137,7 +137,7 @@ class GroupPoller:
     """单个配置组：使用组内学号独立轮询，并推送到组内的聊天。"""
 
     def __init__(self, group: dict, root_config: AstrBotConfig,
-                 send_func: Callable[[str, MessageChain], Awaitable[None]],
+                 send_func: Callable[[str, MessageChain], Awaitable[bool]],
                  storage: PollStorage, charts_dir: Path):
         self.group = group
         self.root_config = root_config
@@ -151,6 +151,7 @@ class GroupPoller:
         self.limit_electricity = _as_float(group.get('limit_electricity'), 10.0)
         self.limit_water = _as_float(group.get('limit_water'), 1.0)
         self.polling_time = max(10, _as_int(group.get('polling_time'), 3600))
+        self.alert_interval = max(0, _as_int(group.get('alert_interval'), 3600))
 
         self.client = WanxiaoClient(self.school_id, self.student_id)
         self.text_builder = PollerTextBuilder(self.limit_electricity, self.limit_water, self.name)
@@ -162,6 +163,7 @@ class GroupPoller:
         self._poller_autonotify: Optional[asyncio.Task] = None
         self._poller_last_run: Tuple[List[RoomResult], float] = ([], 0.0)
         self._last_prune = 0.0
+        self._last_alert_ts = 0.0
         self._chart_seq = 0
         self._file_stem = ''.join(
             char if char.isalnum() or char in '-_' else '_' for char in self.name
@@ -373,12 +375,23 @@ class GroupPoller:
                 continue
 
         logger.debug('配置组【{}】告警房间数量: {}'.format(self.name, len(temp)))
-        if len(temp) > 0:
-            text = MessageChain().message(self.text_builder.active_room_limit_notify(temp))
-            for i in self.umo_list:
-                await self.send_func(i, text)
-            return len(temp)
-        return 0 # no updates
+        if len(temp) == 0:
+            return 0  # no updates
+
+        if self.alert_interval > 0 and now - self._last_alert_ts < self.alert_interval:
+            logger.info(
+                f'配置组【{self.name}】距上次提醒不足 {self.alert_interval} 秒，本轮不重复提醒'
+            )
+            return 0
+
+        text = MessageChain().message(self.text_builder.active_room_limit_notify(temp))
+        sent = False
+        for i in self.umo_list:
+            if await self.send_func(i, text):
+                sent = True
+        if sent:
+            self._last_alert_ts = time.time()
+        return len(temp)
 
     async def poller_main(self):
         while True:
@@ -759,14 +772,15 @@ class PerfectCampusZquQuery(Star):
         finally:
             event.stop_event()
 
-    async def send_message_callback(self, umo: str, message_chain: MessageChain):
+    async def send_message_callback(self, umo: str, message_chain: MessageChain) -> bool:
         for i in range(10):
             try:
                 await self.context.send_message(umo, message_chain)
-                return
+                return True
             except Exception as e:
                 logger.error(f'无法发送消息到 {umo} (第{i + 1}次 ,MessageChain {message_chain}): {e}')
         logger.error(f'无法发送信息到 {umo} ，已取消本次发送')
+        return False
 
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""
