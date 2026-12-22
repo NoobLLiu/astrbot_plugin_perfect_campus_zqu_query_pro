@@ -313,7 +313,7 @@ class GroupPoller:
         return self._poller_last_run[1]
 
 
-@register("astrbot_plugin_perfect_campus_zqu_query", "sctop", "完美校园水电费轮询插件，针对肇庆学院（ZQU）特化", "1.2.0")
+@register("astrbot_plugin_perfect_campus_zqu_query_pro", "sctop", "完美校园水电费轮询插件（加强版），支持多配置组独立轮询推送", "1.2.0")
 class PerfectCampusZquQuery(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context, config)
