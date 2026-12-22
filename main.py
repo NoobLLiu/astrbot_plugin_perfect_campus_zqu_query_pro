@@ -1,20 +1,33 @@
 import asyncio
 import datetime
 import time
+from pathlib import Path
 from typing import List, Tuple, Callable, Awaitable, Dict, Optional
 from zoneinfo import ZoneInfo
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
+from astrbot.core.message.components import Image
 from astrbot.core.message.message_event_result import MessageChain
 
 from .utils import TimeUtils, check_valid_cron_expression
 from .wmxy_client import WanxiaoClient, RoomResult
 from .cron_scheduler import CronScheduler
+from .storage import PollStorage
+from .chart import ChartData, CycleSlot, RoomSeries, render_chart
+
+try:
+    from astrbot.api.star import StarTools
+except ImportError:  # 部分版本未导出 StarTools
+    StarTools = None
 
 
 TZ = ZoneInfo('Asia/Taipei')
+
+HISTORY_RETENTION_DAYS = 180
+MAX_ROOMS_PER_CHART = 4
+CHART_KEEP_SECONDS = 86400
 
 
 def get_electricity_and_water_value(room: RoomResult) -> list[float]:
@@ -124,10 +137,13 @@ class GroupPoller:
     """单个配置组：使用组内学号独立轮询，并推送到组内的聊天。"""
 
     def __init__(self, group: dict, root_config: AstrBotConfig,
-                 send_func: Callable[[str, MessageChain], Awaitable[None]]):
+                 send_func: Callable[[str, MessageChain], Awaitable[bool]],
+                 storage: PollStorage, charts_dir: Path):
         self.group = group
         self.root_config = root_config
         self.send_func = send_func
+        self.storage = storage
+        self.charts_dir = charts_dir
 
         self.name = str(group.get('name') or '').strip()
         self.school_id = str(group.get('school_id') or '').strip()
@@ -135,6 +151,7 @@ class GroupPoller:
         self.limit_electricity = _as_float(group.get('limit_electricity'), 10.0)
         self.limit_water = _as_float(group.get('limit_water'), 1.0)
         self.polling_time = max(10, _as_int(group.get('polling_time'), 3600))
+        self.alert_interval = max(0, _as_int(group.get('alert_interval'), 3600))
 
         self.client = WanxiaoClient(self.school_id, self.student_id)
         self.text_builder = PollerTextBuilder(self.limit_electricity, self.limit_water, self.name)
@@ -145,6 +162,12 @@ class GroupPoller:
         self._cron_autonotify: Optional[CronScheduler] = None
         self._poller_autonotify: Optional[asyncio.Task] = None
         self._poller_last_run: Tuple[List[RoomResult], float] = ([], 0.0)
+        self._last_prune = 0.0
+        self._last_alert_ts = 0.0
+        self._chart_seq = 0
+        self._file_stem = ''.join(
+            char if char.isalnum() or char in '-_' else '_' for char in self.name
+        ) or 'group'
 
     def __check_if_inited(self):
         if not self._is_inited:
@@ -172,6 +195,130 @@ class GroupPoller:
             return True
         return room.roomverify in whitelist or room.roomfullname in whitelist
 
+    def _record_history(self, rooms: List[RoomResult], ts: float):
+        """每次轮询都把各房间的水电余量落库，供趋势图使用。"""
+        for room in rooms:
+            electricity, water = get_electricity_and_water_value(room)
+            self.storage.record(
+                self.name, room.roomverify, room.roomfullname, ts, electricity, water
+            )
+
+        if ts - self._last_prune > 86400:
+            self.storage.prune(ts - HISTORY_RETENTION_DAYS * 86400)
+            self._last_prune = ts
+
+    def _cycle_timestamps(self, scheduled_time) -> List[float]:
+        """返回近 3 个定时周期的时间点，末尾追加本次推送时间。"""
+        now_ts = self.cached_time or time.time()
+        if self._cron_autonotify is None:
+            return [now_ts - self.polling_time * 2, now_ts - self.polling_time, now_ts]
+
+        cursor = scheduled_time if isinstance(scheduled_time, datetime.datetime) \
+            else datetime.datetime.now(tz=TZ)
+        if cursor.tzinfo is None:
+            cursor = cursor.replace(tzinfo=TZ)
+
+        stamps = []
+        for _ in range(3):
+            cursor = self._cron_autonotify.get_prev_run_time(cursor)
+            stamps.append(cursor.timestamp())
+        stamps.reverse()
+        stamps.append(now_ts)
+        return stamps
+
+    @staticmethod
+    def _nearest_sample(samples, target: float, tolerance: float):
+        best = None
+        best_delta = None
+        for sample in samples:
+            delta = abs(sample[0] - target)
+            if best_delta is None or delta < best_delta:
+                best, best_delta = sample, delta
+        if best is None or best_delta is None or best_delta > tolerance:
+            return None
+        return best
+
+    async def _build_chart_images(self, scheduled_time) -> List[Path]:
+        """按近 3 个周期 + 本周期逐次轮询渲染趋势图，返回 PNG 路径列表。"""
+        rooms = self.cached_rooms
+        if not rooms:
+            return []
+
+        try:
+            stamps = self._cycle_timestamps(scheduled_time)
+            tolerance = max(self.polling_time * 1.5, 1800)
+            since = min(stamps) - tolerance
+            last_cycle_start = stamps[-2]
+
+            series_list: List[RoomSeries] = []
+            poll_count = 0
+            for room in rooms:
+                samples = self.storage.history(self.name, room.roomverify, since)
+                cycle_values = []
+                for target in stamps:
+                    sample = self._nearest_sample(samples, target, tolerance)
+                    cycle_values.append((sample[1], sample[2]) if sample else None)
+                polls = [sample for sample in samples if sample[0] > last_cycle_start]
+                poll_count = max(poll_count, len(polls))
+                series_list.append(RoomSeries(room.roomfullname, cycle_values, polls))
+
+            slots = [
+                CycleSlot(ts, datetime.datetime.fromtimestamp(ts, TZ).strftime('%m-%d %H:%M'))
+                for ts in stamps
+            ]
+            title = (
+                f'{series_list[0].name} · 水电余量趋势' if len(series_list) == 1
+                else f'{len(series_list)} 个房间 · 水电余量趋势'
+            )
+            subtitle = '配置组：{} · 更新于 {}'.format(
+                self.name,
+                TimeUtils.get_datetime_strftime_in_tz(
+                    datetime.datetime.fromtimestamp(self.cached_time, TZ), TZ
+                ),
+            )
+            footer = (
+                f'数据源 getbindroom · 本周期轮询 {poll_count} 次 · '
+                f'阈值 电 {self.limit_electricity:g} 度 / 水 {self.limit_water:g} 吨 · '
+                f'历史保留 {HISTORY_RETENTION_DAYS} 天'
+            )
+
+            self.charts_dir.mkdir(parents=True, exist_ok=True)
+            self._cleanup_charts()
+
+            paths = []
+            for offset in range(0, len(series_list), MAX_ROOMS_PER_CHART):
+                data = ChartData(
+                    title=title,
+                    subtitle=subtitle,
+                    slots=slots,
+                    rooms=series_list[offset:offset + MAX_ROOMS_PER_CHART],
+                    limit_electricity=self.limit_electricity,
+                    limit_water=self.limit_water,
+                    footer=footer,
+                    tz=TZ,
+                    poll_gap_seconds=max(self.polling_time * 2.5, 600),
+                )
+                png = await asyncio.to_thread(render_chart, data)
+                self._chart_seq += 1
+                path = self.charts_dir / (
+                    f'{self._file_stem}-{int(self.cached_time)}-{self._chart_seq}.png'
+                )
+                path.write_bytes(png)
+                paths.append(path)
+            return paths
+        except Exception as e:
+            logger.error(f'配置组【{self.name}】生成水电趋势图失败：{e}')
+            return []
+
+    def _cleanup_charts(self):
+        deadline = time.time() - CHART_KEEP_SECONDS
+        for path in self.charts_dir.glob('*.png'):
+            try:
+                if path.stat().st_mtime < deadline:
+                    path.unlink()
+            except OSError:
+                continue
+
     async def init(self):
         self._is_inited = True
         self._poller = asyncio.create_task(self.poller_main())
@@ -198,6 +345,8 @@ class GroupPoller:
 
                 # 没有更新，那就推送！
                 text = MessageChain().message(self.text_builder.active_room_auto_notify(self.cached_rooms, self.cached_time))
+                for path in await self._build_chart_images(scheduled_time):
+                    text.chain.append(Image.fromFileSystem(str(path)))
                 for i in self.umo_list:
                     await self.send_func(i, text)
 
@@ -209,7 +358,9 @@ class GroupPoller:
 
     async def poller_sender(self):
         result = await self.client.get_rooms()
-        self._poller_last_run = (result, time.time())
+        now = time.time()
+        self._poller_last_run = (result, now)
+        self._record_history(result, now)
 
         temp = []
         for i in result:
@@ -224,12 +375,23 @@ class GroupPoller:
                 continue
 
         logger.debug('配置组【{}】告警房间数量: {}'.format(self.name, len(temp)))
-        if len(temp) > 0:
-            text = MessageChain().message(self.text_builder.active_room_limit_notify(temp))
-            for i in self.umo_list:
-                await self.send_func(i, text)
-            return len(temp)
-        return 0 # no updates
+        if len(temp) == 0:
+            return 0  # no updates
+
+        if self.alert_interval > 0 and now - self._last_alert_ts < self.alert_interval:
+            logger.info(
+                f'配置组【{self.name}】距上次提醒不足 {self.alert_interval} 秒，本轮不重复提醒'
+            )
+            return 0
+
+        text = MessageChain().message(self.text_builder.active_room_limit_notify(temp))
+        sent = False
+        for i in self.umo_list:
+            if await self.send_func(i, text):
+                sent = True
+        if sent:
+            self._last_alert_ts = time.time()
+        return len(temp)
 
     async def poller_main(self):
         while True:
@@ -320,6 +482,17 @@ class PerfectCampusZquQuery(Star):
         self.config = config
         self.pollers: Dict[str, GroupPoller] = {}
         self._is_inited = False
+        self.data_dir = self._resolve_data_dir()
+        self.storage: Optional[PollStorage] = None
+
+    @staticmethod
+    def _resolve_data_dir() -> Path:
+        if StarTools is not None:
+            try:
+                return Path(StarTools.get_data_dir())
+            except Exception as e:
+                logger.warning(f'获取插件数据目录失败，回退到插件目录下的 data 文件夹：{e}')
+        return Path(__file__).resolve().parent / 'data'
 
     async def initialize(self):
         """可选择实现异步的插件初始化方法，当实例化该插件类之后会自动调用该方法。"""
@@ -333,6 +506,9 @@ class PerfectCampusZquQuery(Star):
             else:
                 logger.error('尚未配置任何配置组，请先在插件配置的「配置组列表」中添加配置组。')
             return
+
+        self.storage = PollStorage(self.data_dir / 'history.db')
+        logger.info(f'水电历史数据保存在 {self.data_dir / "history.db"}')
 
         for index, group in enumerate(groups):
             if not isinstance(group, dict):
@@ -359,7 +535,10 @@ class PerfectCampusZquQuery(Star):
             else:
                 logger.info(f'配置组【{group_name}】已关闭定时推送功能')
 
-            poller = GroupPoller(group, self.config, self.send_message_callback)
+            poller = GroupPoller(
+                group, self.config, self.send_message_callback,
+                self.storage, self.data_dir / 'charts',
+            )
             try:
                 await poller.init()
             except Exception as e:
@@ -593,17 +772,21 @@ class PerfectCampusZquQuery(Star):
         finally:
             event.stop_event()
 
-    async def send_message_callback(self, umo: str, message_chain: MessageChain):
+    async def send_message_callback(self, umo: str, message_chain: MessageChain) -> bool:
         for i in range(10):
             try:
                 await self.context.send_message(umo, message_chain)
-                return
+                return True
             except Exception as e:
                 logger.error(f'无法发送消息到 {umo} (第{i + 1}次 ,MessageChain {message_chain}): {e}')
         logger.error(f'无法发送信息到 {umo} ，已取消本次发送')
+        return False
 
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""
         await asyncio.gather(*(p.terminate() for p in self.pollers.values()), return_exceptions=True)
         self.pollers.clear()
         self._is_inited = False
+        if self.storage is not None:
+            self.storage.close()
+            self.storage = None
