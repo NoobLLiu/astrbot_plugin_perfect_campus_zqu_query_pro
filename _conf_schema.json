@@ -1,50 +1,75 @@
 {
-  "school_id": {
-    "description": "学校ID",
-    "hint": "参见 https://github.com/zuwei522/perfect-campus_electricity-alert/blob/main/school-list.md",
-    "type": "string"
-  },
-  "student_id": {
-    "description": "学生学号",
-    "hint": "即你的完美校园账号绑定的学校学号",
-    "type": "string"
-  },
-  "limit_electricity": {
-    "description": "电费警告阈值",
-    "hint": "当电费小于或等于该值时，即发送警告信息",
-    "type": "float",
-    "default": 10.0
-  },
-  "limit_water": {
-    "description": "水费警告阈值",
-    "hint": "当水费小于或等于该值时，即发送警告信息",
-    "type": "float",
-    "default": 1.0
-  },
-  "polling_time": {
-    "description": "轮询的等待时间",
-    "hint": "以秒计，建议设置为一个小时以上",
-    "type": "int",
-    "default": 3600
-  },
-  "fixed_notify_cron_on": {
-    "description": "开始定时推送",
-    "type": "bool",
-    "default": false
-  },
-  "fixed_notify_cron": {
-    "description": "固定推送Cron",
-    "hint": "固定提醒/推送当前水电情况到所有聊天的Cron表达式",
-    "type": "string",
-    "default": "0 */8 * * *"
-  },
-  "umo_list": {
-    "description": "需要启用该插件功能的聊天UMO",
-    "type": "list"
-  },
-  "monitor_whitelist": {
-    "description": "需要告警的房间ID白名单",
-    "hint": "留空时对绑定账号下的所有房间进行告警；仅填写需要告警的房间ID(roomverify)或房间名(roomfullname)，两者任一匹配即告警",
-    "type": "list"
+  "groups": {
+    "type": "template_list",
+    "description": "配置组列表",
+    "hint": "可添加多个配置组，每个配置组对应一个学号和一组成员群聊，各配置组独立轮询、独立推送；配置组名称请勿包含空格",
+    "default": [],
+    "templates": {
+      "water_electricity_group": {
+        "name": "水电费配置组",
+        "display_item": "name",
+        "items": {
+          "name": {
+            "type": "string",
+            "description": "配置组名称",
+            "hint": "用于指令中区分不同配置组，请勿包含空格，例如：一组、二组",
+            "default": "默认配置组"
+          },
+          "school_id": {
+            "description": "学校ID",
+            "hint": "参见 https://github.com/zuwei522/perfect-campus_electricity-alert/blob/main/school-list.md",
+            "type": "string",
+            "default": ""
+          },
+          "student_id": {
+            "description": "学生学号",
+            "hint": "即该配置组使用的完美校园账号绑定的学校学号",
+            "type": "string",
+            "default": ""
+          },
+          "limit_electricity": {
+            "description": "电费警告阈值",
+            "hint": "当电费小于或等于该值时，即发送警告信息",
+            "type": "float",
+            "default": 10.0
+          },
+          "limit_water": {
+            "description": "水费警告阈值",
+            "hint": "当水费小于或等于该值时，即发送警告信息",
+            "type": "float",
+            "default": 1.0
+          },
+          "polling_time": {
+            "description": "轮询的等待时间",
+            "hint": "以秒计，建议设置为一个小时以上",
+            "type": "int",
+            "default": 3600
+          },
+          "fixed_notify_cron_on": {
+            "description": "开启定时推送",
+            "type": "bool",
+            "default": false
+          },
+          "fixed_notify_cron": {
+            "description": "固定推送Cron",
+            "hint": "固定提醒/推送当前水电情况到该配置组下所有聊天的Cron表达式",
+            "type": "string",
+            "default": "0 */8 * * *"
+          },
+          "umo_list": {
+            "description": "需要启用该配置组功能的聊天UMO",
+            "hint": "一般无需手动填写，在群聊中执行 /wmxy on <配置组名称> 即可自动加入",
+            "type": "list",
+            "default": []
+          },
+          "monitor_whitelist": {
+            "description": "需要告警的房间ID白名单",
+            "hint": "留空时对绑定账号下的所有房间进行告警；仅填写需要告警的房间ID(roomverify)或房间名(roomfullname)，两者任一匹配即告警",
+            "type": "list",
+            "default": []
+          }
+        }
+      }
+    }
   }
 }
